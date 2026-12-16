@@ -1,0 +1,1 @@
+Added /api/live WebSocket audio session, configurable Whisper model, Tamil/English language hint, and a separate ESP32-S3 live-streaming sketch. Original firmware and College AI/Gemma/FAISS/data are preserved. Read LIVE_STREAMING_TAMIL_UPDATE.md before compiling/flashing.

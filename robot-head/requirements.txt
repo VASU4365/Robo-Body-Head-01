@@ -1,0 +1,20 @@
+numpy
+scikit-learn
+rapidfuzz
+joblib
+faster-whisper
+# faster-whisper passes metadata_errors to av.open; PyAV 19 removed that argument.
+av>=11,<19
+fastapi
+uvicorn[standard]
+edge-tts
+pygame
+
+# Windows SAPI TTS audio returned to ESP32 speaker
+pyttsx3
+
+# Decode neural MP3 audio and normalize volume for ESP32 speaker
+imageio-ffmpeg>=0.5.1
+
+# Optional laptop-microphone STT module used by voice/speech_to_text.py
+SpeechRecognition

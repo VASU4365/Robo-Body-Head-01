@@ -1,0 +1,11 @@
+FIX FOR ARDUINO COMPILATION ERROR
+
+The physical-speaker sketch is intentionally in its own folder:
+  microphone/RoboBuddyVoiceBridge_PhysicalSpeaker/
+
+Open this file in Arduino IDE:
+  RoboBuddyVoiceBridge_PhysicalSpeaker.ino
+
+Do NOT copy this .ino into the existing RoboBuddyVoiceBridge folder. Arduino compiles every .ino file in one sketch folder, which caused redefinition errors for setup(), loop(), WIFI_SSID, and other symbols.
+
+Keep the original working microphone sketch in its original folder as a backup.

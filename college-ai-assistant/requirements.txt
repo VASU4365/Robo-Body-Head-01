@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+sentence-transformers
+faiss-cpu
+numpy
+requests
+edge-tts
+faster-whisper
+av>=11,<19
+python-multipart

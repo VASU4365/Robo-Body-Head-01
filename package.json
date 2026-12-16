@@ -1,0 +1,7 @@
+{
+  "name": "robobuddy-project",
+  "private": true,
+  "scripts": {
+    "dev": "node dev-server.js"
+  }
+}

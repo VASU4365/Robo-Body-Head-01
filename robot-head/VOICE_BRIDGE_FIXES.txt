@@ -1,0 +1,10 @@
+RoboBuddy dual-microphone voice bridge — fixes
+
+This archive includes two small server-side improvements:
+1. The college knowledge retriever answers general department-list questions directly from data/college/departments.json.
+2. Whisper uses beam_size=3 and logs the recognized transcript in the laptop terminal for debugging.
+
+Run from the RoboBuddy project root:
+python -m uvicorn esp32_bridge.server.app:app --host 0.0.0.0 --port 8000
+
+Keep the ESP32 sketch SERVER_URL set to http://192.168.1.100:8000/api/voice (replace the IP if your laptop IP changes).

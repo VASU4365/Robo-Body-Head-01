@@ -1,0 +1,198 @@
+/*
+ RoboBuddy ESP32-S3 LIVE WebSocket voice bridge.
+ Mic: INMP441 BCLK=4, WS=5, SD=6; L/R GND=CH0, 3V3=CH1.
+ Amp: MAX98357A BCLK=15, LRC=16, DIN=17.
+ WebSockets library: Markus Sattler. ArduinoJson v6/v7.
+ Keep TFT disconnected while testing audio. Original tested sketch is untouched.
+*/
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebSocketsClient.h>
+#include <ArduinoJson.h>
+#include "driver/i2s.h"
+#include <math.h>
+
+const char* WIFI_SSID = "YOUR_WIFI_NAME";
+const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+const char* SERVER_HOST = "192.168.1.100"; // laptop IPv4 address
+const uint16_t SERVER_PORT = 8000;
+const char* DEVICE_TOKEN = ""; // set only if laptop has ROBOBUDDY_DEVICE_TOKEN
+const char* LANGUAGE_HINT = "auto"; // "ta" Tamil-only, "en" English-only
+
+static const int MIC_BCLK=4, MIC_WS=5, MIC_DIN=6;
+static const int SPK_BCLK=15, SPK_WS=16, SPK_DOUT=17;
+static const int RATE=16000, MAX_CAPTURE_MS=7000, MIN_CAPTURE_MS=1100, FRAMES=256;
+// Tune these only after checking the serial RMS readings in a quiet room.
+static const int MIC_RMS_THRESHOLD=420, END_SILENCE_MS=850;
+static const float MIC_SOFTWARE_GAIN=1.35f, SPEAKER_SOFTWARE_GAIN=1.25f;
+static const i2s_port_t MIC_PORT=I2S_NUM_0, SPK_PORT=I2S_NUM_1;
+
+WebSocketsClient ws;
+int32_t rawMic[FRAMES*2];
+int16_t mono[FRAMES], stereo[FRAMES*2];
+volatile bool connected=false, finished=false, failed=false;
+String errorText, transcriptText;
+uint32_t samplesSent=0;
+
+bool initMic() {
+  i2s_config_t c={};
+  c.mode=(i2s_mode_t)(I2S_MODE_MASTER|I2S_MODE_RX);
+  c.sample_rate=RATE; c.bits_per_sample=I2S_BITS_PER_SAMPLE_32BIT;
+  c.channel_format=I2S_CHANNEL_FMT_RIGHT_LEFT;
+  c.communication_format=I2S_COMM_FORMAT_STAND_I2S;
+  c.intr_alloc_flags=ESP_INTR_FLAG_LEVEL1; c.dma_buf_count=6; c.dma_buf_len=FRAMES;
+  c.use_apll=false; c.tx_desc_auto_clear=false; c.fixed_mclk=0;
+  i2s_pin_config_t p={}; p.bck_io_num=MIC_BCLK; p.ws_io_num=MIC_WS;
+  p.data_out_num=I2S_PIN_NO_CHANGE; p.data_in_num=MIC_DIN;
+  if(i2s_driver_install(MIC_PORT,&c,0,nullptr)!=ESP_OK) return false;
+  if(i2s_set_pin(MIC_PORT,&p)!=ESP_OK) return false;
+  i2s_zero_dma_buffer(MIC_PORT); return true;
+}
+bool initSpeaker() {
+  i2s_config_t c={};
+  c.mode=(i2s_mode_t)(I2S_MODE_MASTER|I2S_MODE_TX);
+  c.sample_rate=RATE; c.bits_per_sample=I2S_BITS_PER_SAMPLE_16BIT;
+  c.channel_format=I2S_CHANNEL_FMT_RIGHT_LEFT;
+  c.communication_format=I2S_COMM_FORMAT_STAND_I2S;
+  c.intr_alloc_flags=ESP_INTR_FLAG_LEVEL1; c.dma_buf_count=8; c.dma_buf_len=512;
+  c.use_apll=false; c.tx_desc_auto_clear=true; c.fixed_mclk=0;
+  i2s_pin_config_t p={}; p.bck_io_num=SPK_BCLK; p.ws_io_num=SPK_WS;
+  p.data_out_num=SPK_DOUT; p.data_in_num=I2S_PIN_NO_CHANGE;
+  if(i2s_driver_install(SPK_PORT,&c,0,nullptr)!=ESP_OK) return false;
+  if(i2s_set_pin(SPK_PORT,&p)!=ESP_OK) return false;
+  i2s_zero_dma_buffer(SPK_PORT); return true;
+}
+void onWsEvent(WStype_t type,uint8_t* payload,size_t len) {
+  if(type==WStype_CONNECTED) { connected=true; Serial.println("[WS] Connected to laptop."); }
+  else if(type==WStype_DISCONNECTED) { connected=false; if(!finished) {failed=true; errorText="WebSocket disconnected";} }
+  else if(type==WStype_TEXT) {
+    StaticJsonDocument<6144> doc;
+    if(deserializeJson(doc,payload,len)) {failed=true; errorText="Bad server JSON"; return;}
+    const char* kind=doc["type"]|"";
+    if(!strcmp(kind,"processing")) Serial.println("[AI] Recognizing speech and preparing answer...");
+    else if(!strcmp(kind,"answer")) {
+      transcriptText=doc["transcript"]|"";
+      Serial.println("[TRANSCRIPT] "+transcriptText);
+      Serial.println("[ANSWER] "+String((const char*)(doc["answer"]|"")));
+      Serial.printf("[AI] Detected language=%s, elapsed=%lu ms\n",
+                    (const char*)(doc["language"]|"unknown"),
+                    (unsigned long)(doc["elapsed_ms"]|0));
+    } else if(!strcmp(kind,"done")) {finished=true; Serial.println("[PLAYBACK] Stream complete.");}
+    else if(!strcmp(kind,"error")) {failed=true; errorText=doc["message"]|"Server error"; Serial.println("[ERROR] "+errorText);}
+  } else if(type==WStype_BIN) {
+    size_t count=len/2, offset=0;
+    while(offset<count) {
+      size_t n=min((size_t)FRAMES,count-offset);
+      const int16_t* in=(const int16_t*)(payload+offset*2);
+      for(size_t i=0;i<n;i++){
+        int32_t boosted=(int32_t)((float)in[i]*SPEAKER_SOFTWARE_GAIN);
+        int16_t sample=(int16_t)constrain(boosted,-32768,32767);
+        stereo[2*i]=sample; stereo[2*i+1]=sample;
+      }
+      size_t written=0;
+      if(i2s_write(SPK_PORT,stereo,n*4,&written,portMAX_DELAY)!=ESP_OK || written!=n*4) {
+        failed=true; errorText="Speaker I2S write error"; return;
+      }
+      offset+=n;
+    }
+  }
+}
+bool connectWifi() {
+  WiFi.mode(WIFI_STA); WiFi.setSleep(false); WiFi.begin(WIFI_SSID,WIFI_PASSWORD);
+  Serial.print("[WIFI] Connecting");
+  uint32_t t=millis();
+  while(WiFi.status()!=WL_CONNECTED && millis()-t<20000){delay(400);Serial.print(".");}
+  Serial.println();
+  if(WiFi.status()!=WL_CONNECTED){Serial.println("[WIFI] Failed.");return false;}
+  Serial.print("[WIFI] ESP32 IP: ");Serial.println(WiFi.localIP()); return true;
+}
+void speakerTest() {
+  int16_t tone[512*2];
+  for(int base=0;base<RATE;base+=512){
+    for(int i=0;i<512;i++){int16_t v=(int16_t)(4000*sinf(2*PI*440*(base+i)/RATE));tone[2*i]=v;tone[2*i+1]=v;}
+    size_t w=0;i2s_write(SPK_PORT,tone,sizeof(tone),&w,portMAX_DELAY);
+  }
+  i2s_zero_dma_buffer(SPK_PORT);Serial.println("[TEST] 440 Hz tone played.");
+}
+bool askLive(char channel) {
+  connected=false;finished=false;failed=false;errorText="";transcriptText="";samplesSent=0;
+  String path=String("/api/live?language=")+LANGUAGE_HINT;
+  if(strlen(DEVICE_TOKEN)) path+=String("&token=")+DEVICE_TOKEN;
+  ws.begin(SERVER_HOST,SERVER_PORT,path); ws.onEvent(onWsEvent);
+  ws.setReconnectInterval(0); ws.enableHeartbeat(15000,3000,2);
+  uint32_t wait=millis();
+  while(!connected && !failed && millis()-wait<10000){ws.loop();delay(2);}
+  if(!connected){Serial.println("[WS] Could not connect. Check laptop IP, port 8000 and firewall.");ws.disconnect();return false;}
+
+  Serial.println("[MIC] Speak now. Streaming stops after your voice pauses...");
+  Serial.println("[MIC] Auto stop: 850 ms silence; maximum capture 7 seconds.");
+  i2s_zero_dma_buffer(MIC_PORT);
+  uint32_t started=millis();
+  uint32_t lastVoiceAt=started;
+  bool speechDetected=false;
+  while(millis()-started<MAX_CAPTURE_MS && !failed) {
+    size_t bytes=0;
+    if(i2s_read(MIC_PORT,rawMic,sizeof(rawMic),&bytes,pdMS_TO_TICKS(300))!=ESP_OK || bytes<8) {
+      failed=true;errorText="Microphone read failed";break;
+    }
+    size_t frames=bytes/8;
+    uint64_t energy=0;
+    for(size_t i=0;i<frames;i++){
+      int32_t left=rawMic[2*i]>>16, right=rawMic[2*i+1]>>16;
+      int32_t v=(channel=='1')?left:(channel=='2')?right:(left+right)/2;
+      int32_t amplified=(int32_t)((float)v*MIC_SOFTWARE_GAIN);
+      int16_t sample=(int16_t)constrain(amplified,-32768,32767);
+      mono[i]=sample;
+      energy+=(uint64_t)((int32_t)sample*(int32_t)sample);
+    }
+    uint32_t rms=(uint32_t)sqrt((double)energy/(double)frames);
+    if(rms>=MIC_RMS_THRESHOLD) {
+      speechDetected=true;
+      lastVoiceAt=millis();
+    }
+    if(!ws.sendBIN((uint8_t*)mono,frames*2)){failed=true;errorText="WebSocket send failed";break;}
+    samplesSent+=frames;
+    ws.loop();
+    if(speechDetected && millis()-started>=MIN_CAPTURE_MS &&
+       millis()-lastVoiceAt>=END_SILENCE_MS) {
+      Serial.printf("[MIC] End of speech detected (RMS=%lu).\n",(unsigned long)rms);
+      break;
+    }
+    delay(1);
+  }
+  Serial.printf("[MIC] Capture duration=%lu ms; sent %lu samples.\n",
+                (unsigned long)(millis()-started),(unsigned long)samplesSent);
+  if(!speechDetected) Serial.println("[MIC WARNING] Voice level was not detected. Try channel 1/2 or reduce MIC_RMS_THRESHOLD.");
+  if(!failed) ws.sendTXT("END");
+  Serial.printf("[MIC] Sent %lu samples. Waiting for answer stream...\n",(unsigned long)samplesSent);
+  uint32_t t=millis();
+  while(!finished && !failed && millis()-t<180000){ws.loop();delay(2);}
+  ws.disconnect();i2s_zero_dma_buffer(SPK_PORT);
+  if(failed){Serial.println("[LIVE ERROR] "+errorText);return false;}
+  if(!finished){Serial.println("[LIVE] Timed out waiting for answer.");return false;}
+  Serial.println("[DONE] Ready for next question.");return true;
+}
+void setup() {
+  Serial.begin(115200);delay(1000);
+  Serial.println("\n=== RoboBuddy Live Voice Bridge ===");
+  if(!initMic()){Serial.println("[FATAL] Mic I2S init failed.");while(1)delay(1000);}
+  if(!initSpeaker()){Serial.println("[FATAL] Speaker I2S init failed.");while(1)delay(1000);}
+  if(String(WIFI_SSID)=="YOUR_WIFI_NAME") Serial.println("[SETUP] Edit Wi-Fi settings and SERVER_HOST in this sketch.");
+  else connectWifi();
+  Serial.println("Commands: 1=mic CH0, 2=mic CH1, m=average, t=speaker test, h=help");
+  Serial.println("Audio tuning: mic software gain 1.35x; speaker gain 1.25x; auto end-of-speech enabled.");
+}
+void loop() {
+  if(WiFi.status()!=WL_CONNECTED && String(WIFI_SSID)!="YOUR_WIFI_NAME") {
+    static uint32_t last=0;if(millis()-last>10000){last=millis();connectWifi();}
+  }
+  if(Serial.available()){
+    char c=(char)Serial.read();
+    if(c=='1'||c=='2'||c=='m'||c=='M'){
+      if(WiFi.status()!=WL_CONNECTED) Serial.println("[WIFI] Not connected.");
+      else askLive(c=='M'?'m':c);
+    } else if(c=='t'||c=='T') speakerTest();
+    else if(c=='h'||c=='H'||c=='?') Serial.println("1=CH0, 2=CH1, m=average, t=tone test.");
+  }
+  ws.loop();
+}

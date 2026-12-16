@@ -1,0 +1,140 @@
+# RoboBuddy final voice bridge setup
+
+This update preserves the existing RoboBuddy AI, question-answering data, FastAPI routes,
+pairing/dashboard behavior, and the physical-speaker PCM contract. It adds a repeatable
+TTS endpoint smoke test, a Windows server launcher, and safer PCM chunk handling in the
+physical-speaker firmware.
+
+## Voice selection
+
+The physical speaker endpoint defaults to Microsoft Edge Neural TTS voice
+`en-IN-NeerjaNeural` (female Indian English), at `-5%` speaking rate. It returns
+16,000 Hz, mono, signed 16-bit little-endian PCM suitable for the current ESP32-S3
+I2S playback path. Neural TTS requires internet access on the laptop. The endpoint
+attempts a Windows SAPI fallback if Edge TTS fails; the fallback voice may sound less
+natural.
+
+To use another Edge voice, set `ROBOBUDDY_TTS_VOICE` before launching Uvicorn.
+Voice availability is controlled by the online TTS service; naturalness and accent are
+subjective, so test the selected voice on the actual speaker.
+
+## Windows start-up
+
+1. Extract the project ZIP to a normal writable folder.
+2. Open PowerShell in the `RoboBuddyHead1` project root (the folder containing
+   `esp32_bridge`, `ai`, `microphone`, and `requirements.txt`).
+3. Activate the same virtual environment used by the project, if applicable.
+4. Install dependencies if needed:
+
+   ```powershell
+   python -m pip install -r requirements.txt
+   ```
+
+5. Start the server:
+
+   ```powershell
+   .\run_robobuddy_server.ps1
+   ```
+
+   Or use the original command from the project root:
+
+   ```powershell
+   python -m uvicorn esp32_bridge.server.app:app --host 0.0.0.0 --port 8000
+   ```
+
+6. Check `http://127.0.0.1:8000/api/health` on the laptop.
+7. Run the TTS smoke test in a second PowerShell window from the same project root:
+
+   ```powershell
+   python tools/test_tts_endpoint.py
+   ```
+
+   The test should report HTTP 200, 16000 Hz, `s16le-mono`, and a positive even PCM
+   byte count. It saves `robobuddy_tts_test.pcm`; that raw file is a diagnostic sample,
+   not a normal media player file.
+
+## Laptop IP and Wi-Fi
+
+Run `ipconfig` and use the current IPv4 address of the network interface reachable by
+the ESP32-S3. Update `SERVER_BASE_URL` in the firmware to `http://<laptop-ip>:8000`.
+Do not assume a previously used IP remains valid. The laptop firewall must permit inbound
+TCP port 8000 on the network profile used for the robot. The laptop and ESP32 must be on
+a mutually reachable network; guest Wi-Fi/client isolation can prevent access.
+
+Set `WIFI_SSID` and `WIFI_PASSWORD` in the local firmware before upload. Keep credentials
+private. If `ROBOBUDDY_DEVICE_TOKEN` is configured on the server, set the same token in
+firmware. If the token is blank on the server, the firmware token may remain blank.
+
+## Physical wiring used by the current firmware
+
+### INMP441 #1
+- VDD -> ESP32-S3 3V3
+- GND -> ESP32-S3 GND
+- SCK -> GPIO 4
+- WS -> GPIO 5
+- SD -> GPIO 6
+- L/R -> GND (left slot)
+
+### INMP441 #2
+- VDD -> ESP32-S3 3V3
+- GND -> ESP32-S3 GND
+- SCK -> GPIO 4
+- WS -> GPIO 5
+- SD -> GPIO 6
+- L/R -> 3V3 (right slot)
+
+Both microphones share clock and data only when their L/R selection supports left/right
+time-slot output. Firmware reads stereo I2S and selects CH0, CH1, or their average.
+If the actual breakout boards have different labels/behavior, verify their documentation
+before joining SD outputs.
+
+### MAX98357A and speaker
+- BCLK/BCK -> GPIO 15
+- LRC/LCLK/WS -> GPIO 16
+- DIN -> GPIO 17
+- GND -> common ESP32-S3 GND
+- VIN -> a regulated supply within the actual breakout's rating (many boards accept 5 V;
+  verify yours first)
+- Speaker + -> SPK+
+- Speaker - -> SPK-
+
+Never connect SPK- to GND. Never connect the speaker directly to an ESP32 GPIO.
+Do not power the amplifier from an ESP32 pin unless the board's current/power requirements
+and supply rating explicitly support it. Keep the display disconnected until its pin map
+is reconciled with these audio pins.
+
+## Firmware test commands
+
+Open Arduino Serial Monitor at 115200 baud:
+- `h`: show help
+- `t`: play a 440 Hz speaker test tone
+- `1`: record and send microphone channel 0
+- `2`: record and send microphone channel 1
+- `m`: record and send the average of both channels
+
+Pair the device in the laptop dashboard if pairing is enabled. The firmware retains the
+existing pairing/heartbeat flow. This build remains serial-command / fixed-duration
+recording mode; it does not claim to provide continuous hands-free voice-activity
+detection. Add hands-free listening only after the fixed record -> `/api/voice` -> TTS ->
+physical speaker loop is stable, so echo from the speaker does not retrigger recording.
+
+## TTS timeout diagnosis
+
+If the ESP32 prints a negative HTTP status while requesting `/api/tts-audio`, watch the
+laptop terminal:
+- `[TTS AUDIO] Starting neural TTS...`
+- `[TTS AUDIO] Converting speech...`
+- `[TTS AUDIO] Generated by ... PCM bytes=...`
+- `[TTS AUDIO ERROR] ...`
+
+Run the TTS smoke test above on the laptop first. If it fails, fix the server/voice generation
+before debugging the ESP32. If the smoke test passes but the ESP32 times out, confirm the
+firmware `SERVER_BASE_URL`, Wi-Fi reachability, firewall, and server token. If HTTP 200 and
+playback completes but no sound is heard, investigate amplifier power, I2S pins, EN/SD, and
+speaker terminals.
+
+## Important validation note
+
+Automated checks can validate Python syntax and server response format, but cannot prove the
+exact physical wiring, board flash configuration, microphone capture quality, or speaker
+sound on your specific hardware. Test those on the assembled robot.

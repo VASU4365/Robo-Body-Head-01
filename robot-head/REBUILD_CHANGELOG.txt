@@ -1,0 +1,11 @@
+RoboBuddy mic + physical speaker rebuild bundle
+
+Updates in this package:
+- Added Windows START_ROBOBUDDY_SERVER.bat launcher that starts from the project root and keeps the console open.
+- Added CHECK_ROBOBUDDY_SERVER.ps1 to verify /api/health and /api/pair/status.
+- Health response reports the exact loaded app.py path and whether required API routes are registered.
+- Added /api/debug/routes and startup logs to diagnose a stale/wrong server process causing pairing-status 404.
+- Added Serial Monitor command t: a local 440 Hz speaker tone test that does not require Wi-Fi or pairing.
+- Added MIC_SPEAKER_REBUILD_GUIDE.md with staged setup and troubleshooting.
+
+Validation performed: Python syntax compilation of esp32_bridge/server/app.py passed. The ZIP and source were inspected. Physical microphone/speaker behavior and Arduino compilation cannot be verified in this environment and must be tested on the user's hardware.
